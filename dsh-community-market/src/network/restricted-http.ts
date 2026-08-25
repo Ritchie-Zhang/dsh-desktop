@@ -1,7 +1,11 @@
 import dns from 'node:dns'
 import { BlockList, isIP } from 'node:net'
+import net from 'node:net'
+import tls from 'node:tls'
 import https from 'node:https'
+import { execSync } from 'node:child_process'
 import type { IncomingHttpHeaders, IncomingMessage } from 'node:http'
+import type { RequestOptions } from 'node:https'
 import type { CatalogHttpClient, CatalogHttpResponse } from '../contracts/types.js'
 
 const MAX_REDIRECTS = 3
@@ -18,6 +22,114 @@ export class CatalogNetworkError extends Error {
 }
 
 const blockedAddresses = new BlockList()
+
+/* --- system proxy support (env vars take precedence; Windows registry fallback) --- */
+
+interface ProxyTarget {
+  readonly host: string
+  readonly port: number
+}
+
+function parseNoProxy(hostname: string): boolean {
+  const raw = process.env.NO_PROXY ?? process.env.no_proxy ?? ''
+  if (raw.trim() === '') return false
+  const lower = hostname.toLowerCase()
+  return raw.split(',').map(entry => entry.trim().toLowerCase().replace(/^\./u, '')).filter(entry => entry !== '').some(entry => entry === '*' || lower === entry || lower.endsWith(`.${entry}`))
+}
+
+function parseProxyTarget(value: string): ProxyTarget | null {
+  // 支持 "host:port" 与 "http=host:port;https=host:port" 两种常见写法
+  const entries = value.split(';').map(entry => entry.trim()).filter(entry => entry !== '')
+  if (entries.length === 0) return null
+  const byScheme = new Map<string, string>()
+  let plain: string | undefined
+  for (const entry of entries) {
+    const eq = entry.indexOf('=')
+    if (eq === -1) {
+      if (plain === undefined) plain = entry
+      continue
+    }
+    byScheme.set(entry.slice(0, eq).trim().toLowerCase(), entry.slice(eq + 1).trim())
+  }
+  const candidate = byScheme.get('https') ?? byScheme.get('http') ?? plain
+  if (candidate === undefined) return null
+  try {
+    const url = new URL(candidate.includes('://') ? candidate : `http://${candidate}`)
+    return { host: url.hostname, port: url.port === '' ? 80 : Number(url.port) }
+  } catch {
+    return null
+  }
+}
+
+function resolveSystemProxy(): ProxyTarget | null {
+  for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy'] as const) {
+    const value = process.env[key]
+    if (value === undefined || value.trim() === '') continue
+    const target = parseProxyTarget(value)
+    if (target !== null) return target
+  }
+  if (process.platform === 'win32') {
+    try {
+      const out = execSync('reg query "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings" /v ProxyEnable & reg query "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings" /v ProxyServer', { encoding: 'utf8', timeout: 3000 }).toString()
+      const enable = /ProxyEnable\s+REG_DWORD\s+0x1/iu.exec(out)
+      const server = /ProxyServer\s+REG_SZ\s+(\S+)/iu.exec(out)
+      if (enable !== null && server !== null) {
+        return parseProxyTarget(server[1] ?? '')
+      }
+    } catch {
+      /* registry unreadable: stay direct */
+    }
+  }
+  return null
+}
+
+function proxyFor(hostname: string): ProxyTarget | null {
+  if (parseNoProxy(hostname)) return null
+  return resolveSystemProxy()
+}
+
+function connectThroughProxy(proxy: ProxyTarget, targetHost: string, targetPort: number, signal: AbortSignal, timeoutMs: number): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let buffer = ''
+    const socket = net.connect(proxy.port, proxy.host)
+    const fail = (cause: Error) => {
+      if (settled) return
+      settled = true
+      socket.destroy()
+      reject(cause)
+    }
+    const timer = setTimeout(() => fail(new CatalogNetworkError('timeout')), timeoutMs)
+    const onAbort = () => fail(new CatalogNetworkError('timeout'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    socket.once('connect', () => {
+      socket.write(`CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n\r\n`)
+    })
+    const onData = (chunk: Buffer) => {
+      buffer += chunk.toString('latin1')
+      const headerEnd = buffer.indexOf('\r\n\r\n')
+      if (headerEnd === -1) {
+        if (buffer.length > 8192) fail(new CatalogNetworkError('response'))
+        return
+      }
+      if (!/^HTTP\/1\.[01] 2\d\d/u.test(buffer)) {
+        fail(new CatalogNetworkError('http'))
+        return
+      }
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      socket.removeListener('data', onData)
+      socket.removeListener('error', onError)
+      resolve(socket)
+    }
+    const onError = (cause: Error) => fail(cause)
+    socket.on('data', onData)
+    socket.once('error', onError)
+  })
+}
+
 for (const [network, prefix] of [
   ['0.0.0.0', 8],
   ['10.0.0.0', 8],
@@ -127,7 +239,8 @@ function requestOnce(url: URL, signal: AbortSignal, pinned: PinnedAddress): Prom
       if (firstByteTimer !== undefined) clearTimeout(firstByteTimer)
       callback()
     }
-    const request = https.request(url, {
+    const proxy = proxyFor(url.hostname)
+    const requestOptions: RequestOptions = {
       method: 'GET',
       headers: {
         accept: 'application/json',
@@ -135,14 +248,33 @@ function requestOnce(url: URL, signal: AbortSignal, pinned: PinnedAddress): Prom
         'user-agent': 'dsh-community-market/0.1',
       },
       servername: url.hostname,
-      lookup: (_hostname, options, callback) => {
+      signal,
+      timeout: CONNECT_TIMEOUT_MS,
+    }
+    if (proxy === null) {
+      requestOptions.lookup = (_hostname, options, callback) => {
         const result = pinnedLookupResult(options, pinned)
         if (Array.isArray(result)) callback(null, result)
         else callback(null, result.address, result.family)
-      },
-      signal,
-      timeout: CONNECT_TIMEOUT_MS,
-    }, response => {
+      }
+    } else {
+      requestOptions.createConnection = ((_options: unknown, callback: (err: Error | null, socket?: net.Socket) => void) => {
+        void connectThroughProxy(proxy, url.hostname, 443, signal, CONNECT_TIMEOUT_MS).then(
+          tunnel => {
+            // 隧道只是裸 TCP 管道，必须自行升级为 TLS（https 不会对 createConnection 的返回值再包一层）
+            const tlsSocket = tls.connect({ socket: tunnel, servername: url.hostname })
+            tlsSocket.once('secureConnect', () => callback(null, tlsSocket))
+            tlsSocket.once('error', cause => {
+              tlsSocket.destroy()
+              callback(cause)
+            })
+          },
+          cause => callback(cause),
+        )
+        return undefined
+      }) as never
+    }
+    const request = https.request(url, requestOptions, response => {
       firstByteTimer = setTimeout(() => {
         request.destroy(new CatalogNetworkError('timeout'))
       }, FIRST_BYTE_TIMEOUT_MS)

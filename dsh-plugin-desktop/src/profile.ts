@@ -172,6 +172,25 @@ function sameList(left: readonly string[], right: readonly string[]): boolean {
 }
 
 /**
+ * Keep the profile's pnpm settings installable by the bundled pnpm major.
+ * pnpm 11 turns ignored dependency build scripts into a hard error
+ * (ERR_PNPM_IGNORED_BUILDS) that would fail every market install; node-pty
+ * ships prebuilt binaries, so approving it is safe. The profile is also
+ * exempted from the minimumReleaseAge supply-chain gate, which rejects
+ * freshly published plugins. Existing user-owned files are kept as-is.
+ * @param dir - profile directory holding the pnpm settings.
+ */
+function ensurePnpmCompatConfig(dir: string): void {
+  const npmrcPath = join(dir, '.npmrc')
+  if (!existsSync(npmrcPath)) writeFileSync(npmrcPath, 'minimum-release-age=0\n')
+  const workspacePath = join(dir, 'pnpm-workspace.yaml')
+  if (!existsSync(workspacePath)) return
+  const workspace = readFileSync(workspacePath, 'utf8')
+  if (/^allowBuilds\s*:/m.test(workspace)) return
+  writeFileSync(workspacePath, `${workspace.trimEnd()}\n\nallowBuilds:\n  node-pty: true\n`)
+}
+
+/**
  * Initialize or repair the persistent desktop profile.
  * @param home - Harness home containing the profiles directory.
  * @returns the absolute profile directory.
@@ -179,6 +198,7 @@ function sameList(left: readonly string[], right: readonly string[]): boolean {
 export function ensureDesktopProfile(home: string = resolveDshHome()): string {
   const dir = resolveProfileDir(DESKTOP_PROFILE_NAME, home)
   if (!existsSync(join(dir, 'package.json'))) initProfile(dir, REQUIRED_BUNDLES)
+  ensurePnpmCompatConfig(dir)
   const manifest = readProfileManifest(BIN_NAME, dir)
   const rawBundles = (manifest.dsh?.profile as { bundles?: unknown } | undefined)?.bundles
   if (rawBundles !== undefined
@@ -291,6 +311,69 @@ function omitUnresolvedOptionalEntries(
 }
 
 /**
+ * Collect the loader row ids a patch stack inserts, descending into groups.
+ * @param patches - patch layers to scan.
+ * @param sink - set receiving every inserted row id.
+ */
+function collectInsertedIds(patches: readonly PatchOptions[], sink: Set<string>): void {
+  const visit = (row: EntryOptions): void => {
+    if (typeof row.id === 'string') sink.add(row.id)
+    if (row.group === true && Array.isArray(row.config)) {
+      for (const child of row.config as EntryOptions[]) visit(child)
+    }
+  }
+  for (const patch of patches) {
+    if (Array.isArray(patch.insert)) patch.insert.forEach(visit)
+  }
+}
+
+/**
+ * Drop desktop patch rows that a bundle layer already inserts. The dsh CLI
+ * reconciles `dsh.profile.bundles` with the installed state after every
+ * plugin command, so a bundle plugin the desktop patch also mounts (e.g.
+ * dshmarket) reappears in the layer stack; composing both copies makes the
+ * Loader reject the whole tree with "duplicate loader entry id" and the
+ * desktop refuses to boot. The bundle layer wins because it carries the
+ * installed package's own patch.
+ * @param patches - desktop-owned patch list.
+ * @param takenIds - row ids already provided by bundle layers.
+ * @returns patches without the duplicate insert rows.
+ */
+function dropRowsAlreadyInBundles(
+  patches: PatchOptions[],
+  takenIds: ReadonlySet<string>,
+): PatchOptions[] {
+  return patches.map((patch) => {
+    if (!Array.isArray(patch.insert)) return patch
+    const insert = patch.insert.filter(row => typeof row.id !== 'string' || !takenIds.has(row.id))
+    return insert.length === patch.insert.length ? patch : { ...patch, insert }
+  })
+}
+
+/**
+ * Keep only the first insert row for each loader entry id across the whole
+ * ordered layer list. Two market bundles that aggregate the same sub-plugin
+ * (for example two bundles both shipping the skin center) would otherwise
+ * abort the boot with "duplicate loader entry id". First occurrence wins,
+ * matching the layer order the Loader applies.
+ * @param patches - ordered patches from every bundle, profile, and home layer.
+ * @returns the list with later duplicate insert rows dropped.
+ */
+function dedupeInsertedRows(patches: PatchOptions[]): PatchOptions[] {
+  const seen = new Set<string>()
+  return patches.map((patch) => {
+    if (!Array.isArray(patch.insert)) return patch
+    const insert = patch.insert.filter((row) => {
+      if (typeof row.id !== 'string') return true
+      if (seen.has(row.id)) return false
+      seen.add(row.id)
+      return true
+    })
+    return insert.length === patch.insert.length ? patch : { ...patch, insert }
+  })
+}
+
+/**
  * Load and compose one desktop profile generation.
  * @param telemetryDisabled - inherited DSH telemetry opt-out value.
  * @param home - Harness home containing profiles and the machine-wide patch.
@@ -313,7 +396,12 @@ export function prepareDesktopProfile(
   const bareModuleBaseUrl = pathToFileURL(join(profile.dir, 'package.json')).href
   writeFileSync(rootConfig, '[]\n')
 
-  const desktopPatches = loadOverlayPatches(BIN_NAME, DESKTOP_PATCH_PATH)
+  const bundleRowIds = new Set<string>()
+  for (const layer of profile.layers) collectInsertedIds(layer.patches, bundleRowIds)
+  const desktopPatches = dropRowsAlreadyInBundles(
+    loadOverlayPatches(BIN_NAME, DESKTOP_PATCH_PATH),
+    bundleRowIds,
+  )
   const bundlePatches: PatchOptions[] = []
   let desktopLayerInserted = false
   for (const layer of profile.layers) {
@@ -331,11 +419,11 @@ export function prepareDesktopProfile(
     loadedHomePatches,
     bareModuleBaseUrl,
   )
-  const patches: PatchOptions[] = [
+  const patches: PatchOptions[] = dedupeInsertedRows([
     ...bundlePatches,
     ...profile.patches,
     ...homePatches,
-  ]
+  ])
   const rows = new Map<string, EntryOptions>()
   for (const row of composeEntries([patches])) {
     if (typeof row.id === 'string') rows.set(row.id, row)

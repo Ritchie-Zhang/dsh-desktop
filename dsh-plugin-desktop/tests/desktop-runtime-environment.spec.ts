@@ -21,6 +21,23 @@ import {
 
 const temporaryDirectories: string[] = []
 
+// Creating symlinks on Windows needs Developer Mode or an elevated token;
+// skip the symlink-attack guards where the fixture itself cannot be built.
+const symlinkSupported = (() => {
+  try {
+    const probe = mkdtempSync(join(tmpdir(), 'dsh-desktop-symlink-probe-'))
+    try {
+      symlinkSync(probe, join(probe + '-link'))
+      return true
+    } finally {
+      rmSync(probe + '-link', { force: true })
+      rmSync(probe, { recursive: true, force: true })
+    }
+  } catch {
+    return false
+  }
+})()
+
 function temporaryDirectory(): string {
   const directory = mkdtempSync(join(tmpdir(), 'dsh-desktop-pnpm-runtime-'))
   temporaryDirectories.push(directory)
@@ -267,7 +284,7 @@ describe('desktop Host pnpm runtime', () => {
     expect(environment.PATH).toBe(`${pathDir}${pathDelimiter}${originalPath}`)
   })
 
-  it('rejects symlinked state directories before changing PATH', () => {
+  it.skipIf(!symlinkSupported)('rejects symlinked state directories before changing PATH', () => {
     const root = temporaryDirectory()
     const target = join(root, 'target')
     const stateDir = join(root, 'runtime')
@@ -280,7 +297,7 @@ describe('desktop Host pnpm runtime', () => {
     expect(environment).toEqual({ PATH: '/usr/bin' })
   })
 
-  it('rejects a symlinked generated file before changing PATH', () => {
+  it.skipIf(!symlinkSupported)('rejects a symlinked generated file before changing PATH', () => {
     const root = temporaryDirectory()
     const stateDir = join(root, 'runtime')
     const pathDir = join(stateDir, 'bin')

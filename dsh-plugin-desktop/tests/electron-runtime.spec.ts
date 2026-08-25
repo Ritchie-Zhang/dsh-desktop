@@ -1,4 +1,6 @@
+import { readFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DesktopShellSpec } from '../src/runtime.ts'
 
@@ -575,6 +577,10 @@ describe('Electron compatibility runtime', () => {
     })
     try {
       const { ElectronDesktopRuntime } = await import('../src/electron-runtime.ts')
+      const manifest = JSON.parse(readFileSync(
+        join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json'),
+        'utf8',
+      )) as { version: string }
       const runtime = new ElectronDesktopRuntime(async () => {})
       runtime.configureTerminal({
         profileName: 'desktop',
@@ -589,7 +595,7 @@ describe('Electron compatibility runtime', () => {
         appExecutable: process.execPath,
         electronVersion: '43.4.0',
         profileName: 'desktop',
-        productVersion: '2.0.1',
+        productVersion: manifest.version,
         profileDir: '/tmp/dsh-home/profiles/desktop',
         homeDir: '/tmp/dsh-home',
         spawn: expect.any(Function),
@@ -814,13 +820,17 @@ describe('Electron compatibility runtime', () => {
     updater.download.mockResolvedValueOnce('/tmp/DSH-Desktop-2.1.0-mac.dmg')
     const { ElectronDesktopRuntime } = await import('../src/electron-runtime.ts')
     const runtime = new ElectronDesktopRuntime(async () => {})
+    const manifest = JSON.parse(readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json'),
+      'utf8',
+    )) as { version: string }
 
     await expect(runtime.updates.request('https://www.dshdesktop.cn/api/desktop/version', { method: 'GET' }))
       .resolves.toBe(response)
     expect(runtime.updates).toMatchObject({
       isPackaged: false,
       canDownload: false,
-      currentVersion: '2.0.1',
+      currentVersion: manifest.version,
       statePath: join('/tmp/dsh-desktop-user-data', 'updates', 'state.json'),
     })
     electron.app.isPackaged = true

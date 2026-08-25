@@ -1,0 +1,32 @@
+{
+  "name": "workbuddy",
+  "description": "Cockpit (驾驶舱): personal efficiency hub for DSH Desktop. Sidebar entry + cockpit panel that launches the AgentTeams full-flow coding pipeline. Grows into plans / experience log / achievement reports.",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "slots",
+        "sessions",
+        "workspaces"
+      ],
+      "platform": "web"
+    }
+  },
+  "files": [
+    "lib/**/*.js",
+    "client.js",
+    "cordis.patch.yml"
+  ],
+  "license": "MIT",
+  "private": true
+}

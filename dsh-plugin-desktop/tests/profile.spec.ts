@@ -170,6 +170,68 @@ describe('desktop profile composition', {
     expect(() => ensureDesktopProfile(home)).toThrow('dsh.profile.bundles must be an array')
   })
 
+  it('hardens fresh profile pnpm settings for the bundled pnpm major', () => {
+    const home = temporaryHome()
+    const dir = ensureDesktopProfile(home)
+    expect(readFileSync(join(dir, '.npmrc'), 'utf8')).toBe('minimum-release-age=0\n')
+    const workspace = readFileSync(join(dir, 'pnpm-workspace.yaml'), 'utf8')
+    expect(workspace).toContain('nodeLinker: hoisted')
+    expect(workspace).toContain('allowBuilds:\n  node-pty: true')
+    ensureDesktopProfile(home)
+    const repeated = readFileSync(join(dir, 'pnpm-workspace.yaml'), 'utf8')
+    expect(repeated.match(/allowBuilds:/g)?.length).toBe(1)
+  })
+
+  it('preserves user-owned pnpm settings', () => {
+    const home = temporaryHome()
+    const dir = join(home, 'profiles', 'desktop')
+    initProfile(dir, PROFILE_TEMPLATES.web ?? [])
+    writeFileSync(join(dir, '.npmrc'), 'registry=https://example.com/\n')
+    writeFileSync(join(dir, 'pnpm-workspace.yaml'), 'packages:\n  - .\n\nallowBuilds:\n  esbuild: true\n')
+    ensureDesktopProfile(home)
+    expect(readFileSync(join(dir, '.npmrc'), 'utf8')).toBe('registry=https://example.com/\n')
+    const workspace = readFileSync(join(dir, 'pnpm-workspace.yaml'), 'utf8')
+    expect(workspace).toContain('esbuild: true')
+    expect(workspace).not.toContain('node-pty')
+  })
+
+  it('dedupes insert rows shared by two aggregate bundles', () => {
+    const home = temporaryHome()
+    const dir = ensureDesktopProfile(home)
+    const manifestPath = join(dir, 'package.json')
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      dependencies: Record<string, string>
+      dsh: { profile: { bundles: string[] } }
+    }
+    const sharedRow = [
+      '- insert:',
+      '    - id: shared-aggregated-entry',
+      "      name: 'shared-aggregated-plugin'",
+      '',
+    ].join('\n')
+    for (const name of ['fake-bundle-alpha', 'fake-bundle-beta']) {
+      const packageDir = join(dir, 'node_modules', name)
+      mkdirSync(packageDir, { recursive: true })
+      writeFileSync(join(packageDir, 'package.json'), JSON.stringify({
+        name,
+        type: 'module',
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+      }) + '\n')
+      writeFileSync(join(packageDir, 'cordis.patch.yml'), sharedRow)
+      writeFileSync(join(packageDir, 'index.js'), 'export default {}\n')
+    }
+    manifest.dependencies['fake-bundle-alpha'] = '^1.0.0'
+    manifest.dependencies['fake-bundle-beta'] = '^1.0.0'
+    manifest.dsh.profile.bundles.push('fake-bundle-alpha', 'fake-bundle-beta')
+    writeFileSync(manifestPath, JSON.stringify(manifest, undefined, 2) + '\n')
+
+    const prepared = prepareDesktopProfile(undefined, home, 'win32')
+    const rows = composeEntries([prepared.patches])
+      .filter(row => row.id === 'shared-aggregated-entry')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.name).toBe('shared-aggregated-plugin')
+  })
+
   it('assembles the Host shell without replacing the upstream client shell', () => {
     const home = temporaryHome()
     const prepared = prepareDesktopProfile(undefined, home, 'darwin')
@@ -241,6 +303,42 @@ describe('desktop profile composition', {
     expect(rows.find(row => row.id === 'desktop-profiles')).toEqual(expect.objectContaining({
       name: 'dsh-plugin-desktop/profiles',
     }))
+  })
+
+  it('drops a desktop patch row when a bundle layer already inserts it', () => {
+    const home = temporaryHome()
+    const dir = ensureDesktopProfile(home)
+    // Install a bundle plugin whose own patch inserts a row the desktop patch
+    // also mounts (the dshmarket shape): the CLI reconciles such a package
+    // back into dsh.profile.bundles after any plugin command, so composing
+    // both copies must not leave a duplicate loader entry behind.
+    const packageDir = join(dir, 'node_modules', 'dshmarket')
+    mkdirSync(packageDir, { recursive: true })
+    writeFileSync(join(packageDir, 'package.json'), JSON.stringify({
+      name: 'dshmarket',
+      type: 'module',
+      dsh: { bundle: { patch: './cordis.patch.yml' } },
+    }) + '\n')
+    writeFileSync(join(packageDir, 'cordis.patch.yml'), [
+      '- insert:',
+      '    - id: dsh-market',
+      "      name: 'dshmarket'",
+      '',
+    ].join('\n'))
+    const manifestPath = join(dir, 'package.json')
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      dependencies?: Record<string, string>
+      dsh: { profile: { bundles: string[] } }
+    }
+    manifest.dependencies = { ...(manifest.dependencies ?? {}), dshmarket: '^1.0.0' }
+    manifest.dsh.profile.bundles = [...manifest.dsh.profile.bundles, 'dshmarket']
+    writeFileSync(manifestPath, JSON.stringify(manifest, undefined, 2) + '\n')
+
+    const prepared = prepareDesktopProfile(undefined, home, 'darwin')
+    const rows = composeEntries([prepared.patches])
+    const market = rows.filter(row => row.id === 'dsh-market')
+    expect(market).toHaveLength(1)
+    expect(market[0]).toEqual(expect.objectContaining({ name: 'dshmarket' }))
   })
 
   it('boots a selected Web profile without overriding its compatibility UI rows', () => {
