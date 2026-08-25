@@ -1349,6 +1349,10 @@ describe('Electron desktop runtime', () => {
   })
 
   it('coalesces concurrent diagnostic exports and reveals the completed archive', async () => {
+    const manifest = JSON.parse(readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json'),
+      'utf8',
+    )) as { version: string }
     const { ElectronDesktopRuntime } = await import('../src/electron-runtime.ts')
     const runtime = new ElectronDesktopRuntime(async () => {})
     let finishExport: ((path: string) => void) | undefined
@@ -1363,7 +1367,7 @@ describe('Electron desktop runtime', () => {
     expect(diagnostics.export).toHaveBeenCalledWith(
       expect.stringContaining('dsh-desktop-user-data'),
       expect.objectContaining({
-        appVersion: '2.0.3',
+        appVersion: manifest.version,
         crashDumpsDir: expect.stringMatching(/[\\/]Crashpad$/u),
       }),
     )

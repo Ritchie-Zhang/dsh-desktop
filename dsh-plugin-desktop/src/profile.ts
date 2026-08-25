@@ -746,12 +746,13 @@ function dropRowsAlreadyInBundles(
 }
 
 /**
- * Keep only the first insert row for each loader entry id across the whole
- * ordered layer list. Two market bundles that aggregate the same sub-plugin
- * (for example two bundles both shipping the skin center) would otherwise
- * abort the boot with "duplicate loader entry id". First occurrence wins,
- * matching the layer order the Loader applies.
- * @param patches - ordered patches from every bundle, profile, and home layer.
+ * Keep only the first insert row for each loader entry id within the bundle
+ * layers. Two market bundles that aggregate the same sub-plugin (for example
+ * two bundles both shipping the skin center) would otherwise abort the boot
+ * with "duplicate loader entry id". First occurrence wins, matching the layer
+ * order the Loader applies. Cross-layer duplicates stay untouched so
+ * `assertUniqueEntryIds` still rejects them fail-loud.
+ * @param patches - ordered patches from the bundle layers.
  * @returns the list with later duplicate insert rows dropped.
  */
 function dedupeInsertedRows(patches: PatchOptions[]): PatchOptions[] {
@@ -895,12 +896,12 @@ export function prepareDesktopProfile(
       }
     }
   }
-  const patches: PatchOptions[] = dedupeInsertedRows([
-    ...filteredBundles.patches,
+  const patches: PatchOptions[] = [
+    ...dedupeInsertedRows(filteredBundles.patches),
     ...providerPatches,
     ...filteredProfile.patches,
     ...filteredHome.patches,
-  ])
+  ]
   const composedRows = composeEntries([patches])
   assertUniqueEntryIds(composedRows)
   assertEffectiveMarketRows(composedRows, effectiveMarket)
