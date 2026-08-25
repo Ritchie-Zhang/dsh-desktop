@@ -1,13 +1,15 @@
 /** DSH Desktop executable: minimal Electron bootstrap around the Host Cordis root. */
 
-import { app, crashReporter } from 'electron'
-import type { Context } from '@deepseek-ai/cordis'
+import { app, crashReporter, shell } from 'electron'
+import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   boot,
   installFailLoud,
   loadLayeredEnv,
+  PROFILE_PATCH_FILENAME,
+  resolveProfileDir,
   type FailLoudProcess,
 } from '@deepseek-ai/dsh-app-boot'
 import { provideCmdline } from '@deepseek-ai/dsh-cmdline'
@@ -29,6 +31,12 @@ import {
   startDesktopCrashReporting,
   type DesktopRun,
 } from './crash-evidence.ts'
+import { exportDesktopDiagnostics } from './diagnostic-export.ts'
+import { createDesktopLifecycleRecorder } from './lifecycle-events.ts'
+import type {
+  DesktopLifecycleFailureReason,
+  DesktopLifecycleRendererFailureReason,
+} from './lifecycle-events.ts'
 import { FileExporter } from './file-exporter.ts'
 import { DESKTOP_SETTINGS_NAMESPACE, type DesktopSettings } from './index.ts'
 import { LogFileSink } from './log-files.ts'
@@ -38,14 +46,39 @@ import { installProfilePackageResolver } from './module-resolution.ts'
 import { packagedDependencyPath } from './packaged-runtime-path.ts'
 import {
   beginDesktopProfileStartup,
+  assertDesktopProfileName,
+  createDesktopWebProfile,
   listDesktopProfiles,
-  markDesktopProfileFailed,
-  markDesktopProfileHealthy,
+  canDeleteDesktopProfile,
+  deleteDesktopProfile,
+  readDesktopProfileState,
   selectDesktopProfile,
-  type DesktopProfileStartup,
 } from './profile-manager.ts'
 import { DesktopProfileService } from './profile-service.ts'
-import { prepareDesktopProfile, type SkippedOptionalEntry } from './profile.ts'
+import { DesktopActionsService } from './desktop-actions.ts'
+import { clearDesktopProfilePluginState, DesktopPluginsService } from './desktop-plugins.ts'
+import {
+  desktopMarketSnapshotWithEffective,
+  readDesktopMarketStateForUserData,
+  selectDesktopMarketProvider,
+} from './desktop-market.ts'
+import DesktopSettingsController from './desktop-settings-controller.ts'
+import { DesktopStartupRecoveryController } from './startup-recovery-controller.ts'
+import {
+  DesktopStartupRecoveryWindow,
+  type DesktopStartupRecoveryConfigurationPaths,
+  type DesktopStartupRecoveryProfileActions,
+  type DesktopStartupFailureStage,
+} from './startup-recovery-window.ts'
+import { routeDesktopStartupFailure } from './startup-failure-routing.ts'
+import { DesktopStartupGeneration } from './startup-generation.ts'
+import {
+  desktopInstallAnchor,
+  prepareDesktopProfile,
+  type SkippedOptionalEntry,
+} from './profile.ts'
+import { clearDesktopProfileCheckpoint, DesktopProfileCheckpoint } from './profile-checkpoint.ts'
+import { materializeProfile, ProfileMaterializationError } from './profile-materializer.ts'
 import type { DesktopPnpmBootstrap } from './pnpm.ts'
 import {
   createDesktopExitCoordinator,
@@ -58,17 +91,40 @@ import {
   formatWindowsVolumeConcern,
   type WindowsVolumeConcern,
 } from './windows-volume-diagnostics.ts'
+import type { RendererBootReport } from './renderer-boot-contract.ts'
+import { desktopLocaleFromLanguageTag } from './tray-locale.ts'
+import { desktopNativeCopy } from './native-dialog-copy.ts'
+import {
+  desktopDefaultRelaunchArguments,
+  desktopRecoveryModeRequested,
+  desktopRecoveryRelaunchArguments,
+} from './relaunch-arguments.ts'
 
 const BIN_NAME = 'dsh-plugin-desktop'
 const PRODUCT_NAME = 'DSH Desktop'
 
-/** Report profile recovery without changing startup or rollback outcomes. */
-function notifyProfileRecovery(runtime: ElectronDesktopRuntime, logger: DesktopLogger, body: string): void {
-  try {
-    runtime.updates.notify({ title: 'Unable to Open Profile', body })
-  } catch (cause) {
-    logger.error(`${BIN_NAME}: failed to show profile recovery notification: ${cause instanceof Error ? cause.message : String(cause)}`)
+class RendererStartupFailure extends Error {
+  constructor(
+    readonly reason: 'renderer-failed' | 'renderer-timeout',
+    report: Extract<RendererBootReport, { status: 'failed' }>,
+  ) {
+    super(report.error ?? `Renderer boot failed for ${String(report.plugins.length)} plugin(s)`)
+    this.name = 'RendererStartupFailure'
   }
+}
+
+function lifecycleRendererFailureReason(
+  reason: 'renderer-failed' | 'renderer-timeout' | undefined,
+): DesktopLifecycleRendererFailureReason {
+  return reason === 'renderer-timeout' ? 'renderer-timeout' : 'renderer-failed'
+}
+
+function lifecycleStartupFailureReason(
+  cause: unknown,
+  runtime: ElectronDesktopRuntime,
+): DesktopLifecycleFailureReason {
+  if (cause instanceof RendererStartupFailure) return cause.reason
+  return runtime.rendererBootFailureReason ?? 'startup-failed'
 }
 
 /** Report optional user UI plugins skipped to keep startup recoverable. */
@@ -78,12 +134,12 @@ function notifySkippedOptionalEntries(
   entries: readonly SkippedOptionalEntry[],
 ): void {
   if (entries.length === 0) return
+  const copy = desktopNativeCopy(runtime.locale)
   const names = entries.map(entry => entry.name)
-  const suffix = names.length > 1 ? ` and ${names.length - 1} more` : ''
   try {
     runtime.updates.notify({
-      title: 'Skipped Unavailable UI Plugin',
-      body: `${names[0]} is not installed in this profile${suffix}.`,
+      title: copy.skippedPluginTitle,
+      body: copy.skippedPluginBody(names[0]!, names.length - 1),
     })
   } catch (cause) {
     logger.error(`${BIN_NAME}: failed to show skipped plugin notification: ${cause instanceof Error ? cause.message : String(cause)}`)
@@ -104,10 +160,18 @@ function notifyWindowsVolumeConcerns(
   concerns: readonly WindowsVolumeConcern[],
 ): void {
   if (concerns.length === 0) return
+  const copy = desktopNativeCopy(runtime.locale)
+  const concernLabel = concerns[0]?.label
+  const label = runtime.locale === 'zh'
+    ? concernLabel === 'application install' ? '应用安装目录'
+      : concernLabel === 'desktop user data' ? '桌面用户数据'
+        : concernLabel === 'DSH home' ? 'DSH 主目录'
+          : '某个配置路径'
+    : concernLabel ?? 'A configured path'
   try {
     runtime.updates.notify({
-      title: 'Storage May Be Unsupported',
-      body: `${concerns[0]?.label ?? 'A configured path'} is on a volume that may break sandboxed commands or plugin installs.`,
+      title: copy.unsupportedStorageTitle,
+      body: copy.unsupportedStorageBody(label),
     })
   } catch (cause) {
     logger.error(`${BIN_NAME}: failed to show Windows volume warning: ${cause instanceof Error ? cause.message : String(cause)}`)
@@ -116,24 +180,28 @@ function notifyWindowsVolumeConcerns(
 
 /** Start one Electron process and leave lifetime to the mounted desktop plugin. */
 async function start(): Promise<void> {
-  app.setName(PRODUCT_NAME)
   if (!app.requestSingleInstanceLock()) {
     app.quit()
     return
   }
 
-  let current: Context | undefined
-  let profileStartup: DesktopProfileStartup | undefined
-  let profileStatePath: string | undefined
   let shutdown: DesktopShutdown | undefined
   let removeShutdownRequests: (() => void) | undefined
   let removeUncaughtExceptionLogging: (() => void) | undefined
   let removeChildProcessLogging: (() => void) | undefined
-  let disposeDshRuntime: (() => void) | undefined
-  let disposePnpmRuntime: (() => void) | undefined
   let fileExporter: FileExporter | undefined
   let runtime!: ElectronDesktopRuntime
   let logSink: LogFileSink | undefined
+  let startupRecoveryController: DesktopStartupRecoveryController | undefined
+  let startupRecoveryWindow: DesktopStartupRecoveryWindow | undefined
+  let startupRecoveryConfigurationPaths: DesktopStartupRecoveryConfigurationPaths | undefined
+  let profileCheckpoint: DesktopProfileCheckpoint | undefined
+  let startupRecoveryProfileActions: DesktopStartupRecoveryProfileActions | undefined
+  let profileRecoveryActionUsed = false
+  let recoveryTerminalAvailable = false
+  let startupStage: DesktopStartupFailureStage = 'electron-ready'
+  const appVersion = desktopProductVersion()
+  const recoveryModeRequested = desktopRecoveryModeRequested()
   try {
     logSink = new LogFileSink(join(app.getPath('userData'), 'logs'), {
       maxFileBytes: 10 * 1024 * 1024,
@@ -141,17 +209,27 @@ async function start(): Promise<void> {
     })
     logSink.enforceDirectoryCap()
     logSink.purgeOlderThan(7)
-    logSink.writeHeader(`--- ${BIN_NAME} ${PRODUCT_NAME} ${desktopProductVersion()} ${process.platform} node ${process.version} run ${Date.now()} ---`)
+    logSink.writeHeader(`--- ${BIN_NAME} ${PRODUCT_NAME} ${appVersion} ${process.platform} node ${process.version} run ${Date.now()} ---`)
   } catch (cause) {
     const detail = cause instanceof Error ? cause.message : String(cause)
     process.stderr.write(`${BIN_NAME}: file logging unavailable: ${maskSecrets(detail)}\n`)
     logSink = undefined
   }
   const electronLogger = new ElectronStderrLogger(logSink)
+  const generation = new DesktopStartupGeneration({ logger: electronLogger })
+  const generationId = generation.id
+  const lifecycleRecorder = createDesktopLifecycleRecorder({
+    userDataDir: app.getPath('userData'),
+    appVersion,
+    platform: process.platform,
+    arch: process.arch,
+    logger: electronLogger,
+  })
+  lifecycleRecorder.startStartup(startupStage)
   try {
     startDesktopCrashReporting(crashReporter, {
       productName: PRODUCT_NAME,
-      version: desktopProductVersion(),
+      version: appVersion,
       platform: process.platform,
       arch: process.arch,
     })
@@ -165,7 +243,7 @@ async function start(): Promise<void> {
       {
         startedAt: new Date().toISOString(),
         pid: process.pid,
-        version: desktopProductVersion(),
+        version: appVersion,
       },
     )
     const previousRun = desktopRun.previousRun
@@ -181,7 +259,9 @@ async function start(): Promise<void> {
   const nativeExit = createDesktopExitCoordinator(
     {
       prepareToQuit: () => { runtime.prepareToQuit() },
-      relaunch: () => { app.relaunch() },
+      relaunch: args => {
+        app.relaunch({ args: [...(args ?? desktopDefaultRelaunchArguments())] })
+      },
       exit: code => { app.exit(code) },
     },
     () => {
@@ -196,34 +276,32 @@ async function start(): Promise<void> {
     },
   )
   let restartRequested = false
-  runtime = new ElectronDesktopRuntime(async () => {
+  runtime = new ElectronDesktopRuntime(async target => {
     if (shutdown === undefined) {
       throw new Error('dsh-plugin-desktop: shutdown coordinator is not ready')
     }
     if (restartRequested) return
     restartRequested = true
-    nativeExit.requestRelaunch()
+    nativeExit.requestRelaunch(
+      target === 'recovery'
+        ? desktopRecoveryRelaunchArguments()
+        : desktopDefaultRelaunchArguments(),
+    )
     await shutdown.request(0)
   }, (report) => {
-    if (profileStartup === undefined || profileStatePath === undefined) {
-      throw new Error('dsh-plugin-desktop: renderer boot health arrived before profile startup')
+    if (report.status === 'failed') {
+      lifecycleRecorder.finishRendererBoot(
+        report,
+        lifecycleRendererFailureReason(runtime.rendererBootFailureReason),
+      )
     }
-    if (report.status === 'healthy') {
-      markDesktopProfileHealthy(profileStatePath, profileStartup.profileName)
-    } else {
-      markDesktopProfileFailed(profileStatePath, profileStartup.profileName)
-    }
+    // Main owns every pre-health failure branch. Returning true prevents the
+    // legacy Renderer recovery dialog from racing the native startup window.
+    return report.status === 'failed'
   }, electronLogger)
   const finalExit = (code: number): void => { nativeExit.finish(code) }
   shutdown = createDesktopShutdown(
-    async () => {
-      try {
-        await current?.fiber.dispose()
-      } finally {
-        disposeDshRuntime?.()
-        disposePnpmRuntime?.()
-      }
-    },
+    async () => { await generation.release() },
     finalExit,
   )
   const requestQuit = (code: number): void => { void shutdown.request(code) }
@@ -234,41 +312,76 @@ async function start(): Promise<void> {
   )
   removeShutdownRequests = installShutdownRequests(process, app, requestQuit)
 
-  app.on('second-instance', () => { runtime.show() })
-  await app.whenReady()
-  if (process.platform === 'win32') app.setAppUserModelId('ai.deepseek.dsh.desktop')
-  if (app.isPackaged && process.cwd() === '/') process.chdir(app.getPath('home'))
-  const shellEnvironmentResolution = await resolveDesktopShellEnvironment({
-    environment: process.env,
-    home: app.getPath('home'),
-    isPackaged: app.isPackaged,
-    platform: process.platform,
-  })
-  for (const [name, value] of Object.entries(shellEnvironmentResolution.updates)) process.env[name] = value
-  const homeDir = resolveDshHome()
-  const windowsVolumeConcerns = diagnoseWindowsVolumes(process.platform, [
-    { label: 'application install', path: process.execPath },
-    { label: 'desktop user data', path: app.getPath('userData') },
-    { label: 'DSH home', path: homeDir },
-  ])
-  warnWindowsVolumeConcerns(electronLogger, windowsVolumeConcerns)
-
-  const failLoudProcess: FailLoudProcess = {
-    on: (event, handler) => process.on(event, handler),
-    off: (event, handler) => process.off(event, handler),
-    stderr: electronLogger,
-    exit: finalExit,
-  }
-  installFailLoud(BIN_NAME, failLoudProcess, async () => {
+  const openStartupRecoveryWindow = async (
+    failureDetail: string,
+    controller: DesktopStartupRecoveryController | undefined,
+    requested = false,
+  ): Promise<'restart' | 'quit' | 'unavailable'> => {
+    if (!app.isReady()) return 'unavailable'
     try {
-      await current?.fiber.dispose()
+      startupRecoveryWindow = new DesktopStartupRecoveryWindow({
+        ...(controller === undefined ? {} : { controller }),
+        ...(startupRecoveryConfigurationPaths === undefined
+          ? {}
+          : { configurationPaths: startupRecoveryConfigurationPaths }),
+        locale: desktopLocaleFromLanguageTag(app.getLocale()),
+        failureStage: startupStage,
+        failureDetail: maskSecrets(failureDetail),
+        ...(requested ? { requested: true } : {}),
+        exportDiagnostics: async signal => await exportDesktopDiagnostics(app.getPath('userData'), {
+          appVersion,
+          crashDumpsDir: app.getPath('crashDumps'),
+          signal,
+        }),
+        ...(recoveryTerminalAvailable ? { openTerminal: () => { runtime.openTerminal() } } : {}),
+        ...(startupRecoveryProfileActions === undefined ? {} : { profileActions: startupRecoveryProfileActions }),
+      })
+      return await startupRecoveryWindow.run()
+    } catch (cause) {
+      electronLogger.error(
+        `${BIN_NAME}: failed to open startup recovery window: ${cause instanceof Error ? cause.message : String(cause)}`,
+      )
+      return 'unavailable'
     } finally {
-      disposeDshRuntime?.()
-      disposePnpmRuntime?.()
+      startupRecoveryWindow = undefined
     }
-  })
+  }
 
+  app.on('second-instance', () => {
+    if (startupRecoveryWindow !== undefined) startupRecoveryWindow.show()
+    else runtime.show()
+  })
   try {
+    await app.whenReady()
+    startupStage = 'shell-environment'
+    lifecycleRecorder.transitionStartupStage(startupStage)
+    if (process.platform === 'win32') app.setAppUserModelId('ai.deepseek.dsh.desktop')
+    if (app.isPackaged && process.cwd() === '/') process.chdir(app.getPath('home'))
+    const shellEnvironmentResolution = await resolveDesktopShellEnvironment({
+      environment: process.env,
+      home: app.getPath('home'),
+      isPackaged: app.isPackaged,
+      platform: process.platform,
+    })
+    for (const [name, value] of Object.entries(shellEnvironmentResolution.updates)) process.env[name] = value
+    const homeDir = resolveDshHome()
+    const windowsVolumeConcerns = diagnoseWindowsVolumes(process.platform, [
+      { label: 'application install', path: process.execPath },
+      { label: 'desktop user data', path: app.getPath('userData') },
+      { label: 'DSH home', path: homeDir },
+    ])
+    warnWindowsVolumeConcerns(electronLogger, windowsVolumeConcerns)
+
+    const failLoudProcess: FailLoudProcess = {
+      on: (event, handler) => process.on(event, handler),
+      off: (event, handler) => process.off(event, handler),
+      stderr: electronLogger,
+      exit: finalExit,
+    }
+    installFailLoud(BIN_NAME, failLoudProcess, async () => { await generation.release() })
+
+    startupStage = 'runtime-bootstrap'
+    lifecycleRecorder.transitionStartupStage(startupStage)
     const environment = loadLayeredEnv(BIN_NAME, process.cwd())
     const electronVersion = process.versions.electron
     if (electronVersion === undefined) {
@@ -283,18 +396,153 @@ async function start(): Promise<void> {
       stateDir: join(app.getPath('userData'), 'runtime-commands'),
       environment: process.env,
     })
-    const releasePnpmRuntime = (): void => { pnpmRuntime.dispose() }
-    disposePnpmRuntime = releasePnpmRuntime
+    const releasePnpmRuntime = generation.own(() => { pnpmRuntime.dispose() })
     const selectionStatePath = join(app.getPath('userData'), 'profile-selection', 'state.json')
-    profileStatePath = selectionStatePath
-    profileStartup = beginDesktopProfileStartup(selectionStatePath, homeDir)
+    const pluginManagementStatePath = join(app.getPath('userData'), 'plugin-management', 'state.json')
+    const startupRecoveryStatePath = join(app.getPath('userData'), 'startup-recovery', 'state.json')
+    startupStage = 'profile-selection'
+    lifecycleRecorder.transitionStartupStage(startupStage)
+    const profileStartup = beginDesktopProfileStartup(selectionStatePath, homeDir)
     const activeProfileName = profileStartup.profileName
-    const prepared = prepareDesktopProfile(
+    const activeProfileDir = resolveProfileDir(activeProfileName, homeDir)
+    const recoveryProfileToken = randomUUID()
+    startupRecoveryProfileActions = {
+      token: recoveryProfileToken,
+      list: () => listDesktopProfiles(homeDir).map(profile => ({
+        name: profile.name,
+        current: profile.name === activeProfileName,
+        selectable: profile.webCapable && profile.problem === undefined,
+      })),
+      switchProfile: (name, token) => {
+        if (token !== recoveryProfileToken || profileRecoveryActionUsed) {
+          throw new Error(`${BIN_NAME}: the Profile recovery action is no longer valid`)
+        }
+        profileRecoveryActionUsed = true
+        assertDesktopProfileName(name)
+        const selection = readDesktopProfileState(selectionStatePath)
+        if (selection.active !== activeProfileName) throw new Error(`${BIN_NAME}: active Profile changed before recovery`)
+        const target = listDesktopProfiles(homeDir).find(profile => profile.name === name)
+        if (target === undefined || !target.webCapable || target.problem !== undefined) {
+          throw new Error(`${BIN_NAME}: Profile ${JSON.stringify(name)} is unavailable`)
+        }
+        selectDesktopProfile(selectionStatePath, homeDir, name)
+      },
+      openCreator: () => {
+        runtime.openProfileCreateWindow({
+          onSubmit: async name => {
+            assertDesktopProfileName(name)
+            const selection = readDesktopProfileState(selectionStatePath)
+            if (selection.active !== activeProfileName) throw new Error(`${BIN_NAME}: active Profile changed before recovery`)
+            createDesktopWebProfile(homeDir, name)
+            selectDesktopProfile(selectionStatePath, homeDir, name)
+          },
+        })
+      },
+    }
+    try {
+      profileCheckpoint = new DesktopProfileCheckpoint({
+        userDataDir: app.getPath('userData'),
+        profileDir: activeProfileDir,
+        profileName: activeProfileName,
+        provider: 'desktop-profile',
+        appVersion,
+      })
+    } catch (cause) {
+      electronLogger.error(
+        `${BIN_NAME}: healthy profile checkpoints are unavailable: ${cause instanceof Error ? cause.message : String(cause)}`,
+      )
+    }
+    startupRecoveryConfigurationPaths = {
+      settingsDocument: join(homeDir, 'settings.yaml'),
+      profilePatch: join(activeProfileDir, PROFILE_PATCH_FILENAME),
+      profileManifest: join(activeProfileDir, 'package.json'),
+      profileDirectory: activeProfileDir,
+    }
+    if (profileCheckpoint !== undefined) {
+      startupRecoveryController = new DesktopStartupRecoveryController({
+        pluginState: {
+          profileName: activeProfileName,
+          homeDir,
+          statePath: startupRecoveryStatePath,
+        },
+        generationId,
+        currentGeneration: () => ({
+          profileName: readDesktopProfileState(selectionStatePath).active,
+          generationId,
+        }),
+        checkpoints: profileCheckpoint,
+        openCheckpointDirectory: async path => {
+          const error = await shell.openPath(path)
+          if (error.length > 0) throw new Error(error)
+        },
+        afterCheckpointRestore: async result => {
+          if (!result.changedFiles.some(name => name === 'package.json'
+            || name === 'pnpm-lock.yaml' || name === 'pnpm-workspace.yaml')) return
+          await materializeProfile({
+            appExecutable: process.execPath,
+            clearEnvironmentPath: pnpmRuntime.clearEnvironmentPath,
+            pnpmBinPath,
+            nodeBinDir: pnpmRuntime.nodeBinDir,
+            nodeShimPath: pnpmRuntime.nodeShimPath,
+            homeDir,
+            profileDir: activeProfileDir,
+            electronVersion,
+          })
+        },
+      })
+    }
+    if (recoveryModeRequested) {
+      const recoveryResult = await openStartupRecoveryWindow(
+        'Recovery mode was requested from the Desktop restart menu.',
+        startupRecoveryController,
+        true,
+      )
+      startupRecoveryController?.dispose()
+      startupRecoveryController = undefined
+      if (recoveryResult === 'restart') nativeExit.requestRelaunch()
+      await shutdown.request(recoveryResult === 'restart' ? 0 : 1)
+      return
+    }
+    startupStage = 'profile-composition'
+    lifecycleRecorder.transitionStartupStage(startupStage)
+    const marketUserDataDir = app.getPath('userData')
+    const marketSelection = readDesktopMarketStateForUserData(marketUserDataDir)
+    const preparationHooks = {
+      onSettingsDocumentResolved: (settingsDocument: string) => {
+        if (startupRecoveryConfigurationPaths === undefined) return
+        startupRecoveryConfigurationPaths = {
+          ...startupRecoveryConfigurationPaths,
+          settingsDocument,
+        }
+      },
+    }
+    let prepared = prepareDesktopProfile(
       process.env.DSH_TELEMETRY_DISABLED,
       homeDir,
       process.platform,
       activeProfileName,
+      pluginManagementStatePath,
+      marketSelection,
+      startupRecoveryStatePath,
+      preparationHooks,
     )
+    if (profileCheckpoint === undefined) {
+      try {
+        profileCheckpoint = new DesktopProfileCheckpoint({
+          userDataDir: app.getPath('userData'),
+          profileDir: prepared.profile.dir,
+          profileName: activeProfileName,
+          provider: 'desktop-profile',
+          appVersion,
+        })
+      } catch (cause) {
+        electronLogger.error(
+          `${BIN_NAME}: healthy profile checkpoints remain unavailable: ${cause instanceof Error ? cause.message : String(cause)}`,
+        )
+      }
+    }
+    startupStage = 'runtime-bootstrap'
+    lifecycleRecorder.transitionStartupStage(startupStage)
     const dshBootstrapPath = fileURLToPath(new URL('./desktop-cli.js', import.meta.url))
     const dshRuntime = process.platform === 'win32'
       ? installDesktopDshRuntime({
@@ -307,8 +555,46 @@ async function start(): Promise<void> {
           environment: process.env,
         })
       : undefined
-    const releaseDshRuntime = (): void => { dshRuntime?.dispose() }
-    disposeDshRuntime = releaseDshRuntime
+    const releaseDshRuntime = generation.own(() => { dshRuntime?.dispose() })
+    if (prepared.requiresDependencyMigration) {
+      electronLogger.error(`${BIN_NAME}: migrating legacy Profile dependency layout with packaged pnpm`)
+      try {
+        await materializeProfile({
+          appExecutable: process.execPath,
+          clearEnvironmentPath: pnpmRuntime.clearEnvironmentPath,
+          pnpmBinPath,
+          nodeBinDir: pnpmRuntime.nodeBinDir,
+          nodeShimPath: pnpmRuntime.nodeShimPath,
+          homeDir,
+          profileDir: prepared.profile.dir,
+          electronVersion,
+          updateLockfile: true,
+        })
+        prepared = prepareDesktopProfile(
+          process.env.DSH_TELEMETRY_DISABLED,
+          homeDir,
+          process.platform,
+          activeProfileName,
+          pluginManagementStatePath,
+          marketSelection,
+          startupRecoveryStatePath,
+          preparationHooks,
+        )
+        if (prepared.requiresDependencyMigration) {
+          throw new Error(`${BIN_NAME}: packaged pnpm did not produce compatible Profile dependency metadata`)
+        }
+      } catch (migrationCause) {
+        const detail = migrationCause instanceof ProfileMaterializationError
+          ? migrationCause.result?.stderr || migrationCause.message
+          : migrationCause instanceof Error ? migrationCause.message : String(migrationCause)
+        throw new Error(`${BIN_NAME}: Profile dependency migration failed: ${maskSecrets(detail)}`)
+      }
+    }
+    if (prepared.marketFailure !== undefined) {
+      electronLogger.error(
+        `${BIN_NAME}: requested Market provider ${prepared.market.requested} was disabled for this generation: ${prepared.marketFailure}`,
+      )
+    }
     const desktopPnpmBootstrap: DesktopPnpmBootstrap = {
       activeProfileName,
       activeProfileDir: prepared.profile.dir,
@@ -321,12 +607,23 @@ async function start(): Promise<void> {
       clearEnvironmentPath: pnpmRuntime.clearEnvironmentPath,
       dshBootstrapPath,
     }
+    startupStage = 'host-boot'
+    lifecycleRecorder.transitionStartupStage(startupStage)
     const releasePackageResolver = installProfilePackageResolver(prepared.bareModuleBaseUrl)
+    // Configure the launcher-owned terminal before Host boot so the native
+    // recovery window can still open it when profile composition fails.
+    runtime.configureTerminal({
+      profileName: activeProfileName,
+      profileDir: prepared.profile.dir,
+      homeDir: prepared.homeDir,
+    })
+    recoveryTerminalAvailable = true
     const ctx = await boot(
       BIN_NAME,
       prepared.rootConfig,
       prepared.patches,
       async (hostCtx) => {
+        generation.bindHost(hostCtx)
         hostCtx.effect(
           () => releasePnpmRuntime,
           'dsh-plugin-desktop: packaged pnpm runtime PATH',
@@ -337,7 +634,6 @@ async function start(): Promise<void> {
             'dsh-plugin-desktop: packaged dsh runtime PATH',
           )
         }
-        current = hostCtx
         hostCtx.effect(
           () => releasePackageResolver,
           'dsh-plugin-desktop: profile package resolution',
@@ -345,6 +641,19 @@ async function start(): Promise<void> {
         hostCtx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, environment)
         hostCtx.provide('desktopRuntime', runtime)
         hostCtx.provide('desktopPnpmBootstrap', desktopPnpmBootstrap)
+        await hostCtx.plugin(DesktopActionsService, {
+          openTerminal: () => { runtime.openTerminal() },
+          requestRestart: () => runtime.requestRestart(),
+        })
+        if (prepared.market.effective === 'community-market') {
+          await hostCtx.plugin(DesktopPluginsService, {
+            profileName: activeProfileName,
+            homeDir,
+            statePath: pluginManagementStatePath,
+            recoveryStatePath: startupRecoveryStatePath,
+            installAnchor: desktopInstallAnchor(),
+          })
+        }
         if (logSink !== undefined) {
           fileExporter = new FileExporter(logSink)
           hostCtx.logger.exporter(fileExporter)
@@ -354,12 +663,75 @@ async function start(): Promise<void> {
             name: activeProfileName,
             dir: prepared.profile.dir,
           },
+          create: name => createDesktopWebProfile(homeDir, name),
           list: () => listDesktopProfiles(homeDir),
+          canDelete: name => canDeleteDesktopProfile({
+            home: homeDir,
+            selectionStatePath,
+            currentProfileName: activeProfileName,
+          }, name),
+          delete: name => deleteDesktopProfile({
+            home: homeDir,
+            selectionStatePath,
+            currentProfileName: activeProfileName,
+            clearDisabledState: () => clearDesktopProfilePluginState(pluginManagementStatePath, name),
+            clearCheckpoint: () => clearDesktopProfileCheckpoint(app.getPath('userData'), resolveProfileDir(name, homeDir)),
+          }, name),
           persistSelection: name => { selectDesktopProfile(selectionStatePath, homeDir, name) },
           requestRestart: () => runtime.requestRestart(),
         })
+        let pendingSettingsRestart: ReturnType<typeof setImmediate> | undefined
+        const scheduleSettingsRestart = (): void => {
+          pendingSettingsRestart ??= setImmediate(() => {
+            pendingSettingsRestart = undefined
+            void runtime.requestRestart().catch((cause: unknown) => {
+              hostCtx.logger.error(
+                `${BIN_NAME}: failed to restart after Desktop setting change: ${cause instanceof Error ? cause.message : String(cause)}`,
+              )
+            })
+          })
+        }
+        hostCtx.effect(() => () => {
+          if (pendingSettingsRestart !== undefined) clearImmediate(pendingSettingsRestart)
+          pendingSettingsRestart = undefined
+        }, 'dsh-plugin-desktop: pending Desktop settings restart')
+        const readMarket = () => desktopMarketSnapshotWithEffective(
+          readDesktopMarketStateForUserData(marketUserDataDir),
+          prepared.market.effective,
+        )
+        hostCtx.provide('desktopSettingsController', new DesktopSettingsController({
+          profiles: hostCtx.desktopProfiles,
+          persistProfileSelection: name => {
+            selectDesktopProfile(selectionStatePath, homeDir, name)
+          },
+          readMarket,
+          selectMarket: async provider => desktopMarketSnapshotWithEffective(
+            await selectDesktopMarketProvider(marketUserDataDir, provider),
+            prepared.market.effective,
+          ),
+          scheduleRestart: scheduleSettingsRestart,
+          scheduleRecoveryRestart: () => {
+            void runtime.requestRecoveryRestart().catch((cause: unknown) => {
+              hostCtx.logger.error(
+                `${BIN_NAME}: failed to restart in recovery mode: ${cause instanceof Error ? cause.message : String(cause)}`,
+              )
+            })
+          },
+          openTerminal: () => { runtime.openTerminal() },
+          reloadRenderer: () => { runtime.reloadRenderer() },
+          toggleDeveloperTools: () => { runtime.toggleDeveloperTools() },
+          exportDiagnostics: () => runtime.exportDiagnostics(),
+          openProfileCreator: () => {
+            runtime.openProfileCreateWindow({
+              onSubmit: async name => {
+                hostCtx.desktopProfiles.create(name)
+                await hostCtx.desktopProfiles.select(name)
+              },
+            })
+          },
+        }))
         provideCmdline(hostCtx, {
-          args: ['--host', '127.0.0.1', '--port', '0'],
+          args: ['--host', '127.0.0.1', '--port', String(prepared.port)],
           exit: requestQuit,
         })
       },
@@ -368,49 +740,130 @@ async function start(): Promise<void> {
       releasePackageResolver()
       throw cause
     })
-    current = ctx
+    generation.bindHost(ctx)
     fileExporter?.setThreshold((ctx.settings.get(DESKTOP_SETTINGS_NAMESPACE) as DesktopSettings | undefined)?.logLevel ?? 'info')
     ctx.on('settings/updated', (namespace, next) => {
       if (namespace !== DESKTOP_SETTINGS_NAMESPACE) return
       fileExporter?.setThreshold((next as DesktopSettings).logLevel)
     })
-    runtime.configureTerminal({
-      profileName: activeProfileName,
-      profileDir: prepared.profile.dir,
-      homeDir: prepared.homeDir,
-    })
-    await runtime.mountScheduled()
-    notifySkippedOptionalEntries(runtime, electronLogger, prepared.skippedOptionalEntries)
-    notifyWindowsVolumeConcerns(runtime, electronLogger, windowsVolumeConcerns)
-    if (profileStartup.rolledBackFrom !== undefined) {
-      notifyProfileRecovery(
-        runtime,
-        electronLogger,
-        `Reopened last-known-good profile ${activeProfileName}.`,
-      )
-    }
-  } catch (cause) {
-    electronLogger.errorCause(cause)
-    let exitCode = 1
-    if (profileStartup !== undefined && profileStatePath !== undefined) {
-      const retryLastKnownGood = profileStartup.profileName !== profileStartup.state.lastKnownGood
-      try {
-        markDesktopProfileFailed(profileStatePath, profileStartup.profileName)
-        if (retryLastKnownGood) {
-          nativeExit.requestRelaunch()
-          exitCode = 0
-          notifyProfileRecovery(
-            runtime,
-            electronLogger,
-            `Reopening last-known-good profile ${profileStartup.state.lastKnownGood}.`,
+    startupStage = 'renderer-startup'
+    lifecycleRecorder.transitionStartupStage(startupStage)
+    lifecycleRecorder.startRendererBoot()
+    const rendererBoot = runtime.beginRendererBootMonitoring({
+      commitHealthy: async () => {
+        lifecycleRecorder.finishRendererBoot({ status: 'healthy' }, 'renderer-failed')
+        startupStage = 'health-commit'
+        lifecycleRecorder.transitionStartupStage(startupStage)
+        try {
+          profileCheckpoint?.captureHealthy()
+        } catch (cause) {
+          electronLogger.error(
+            `${BIN_NAME}: failed to checkpoint the healthy profile configuration: ${cause instanceof Error ? cause.message : String(cause)}`,
           )
         }
-      } catch (stateCause) {
-        electronLogger.error(`dsh-plugin-desktop: failed to roll back desktop profile state: ${stateCause instanceof Error ? stateCause.message : String(stateCause)}`)
+      },
+    })
+    const [, rendererVerdict] = await Promise.all([
+      runtime.mountScheduled(),
+      rendererBoot,
+    ])
+    const rendererReport = rendererVerdict.report
+    if ('failureReason' in rendererVerdict) {
+      throw new RendererStartupFailure(
+        rendererVerdict.failureReason,
+        rendererVerdict.report,
+      )
+    }
+    lifecycleRecorder.completeStartup(startupStage, rendererReport)
+    notifySkippedOptionalEntries(runtime, electronLogger, prepared.skippedOptionalEntries)
+    notifyWindowsVolumeConcerns(runtime, electronLogger, windowsVolumeConcerns)
+  } catch (cause) {
+    runtime.stopRendererBootMonitoring()
+    lifecycleRecorder.failRendererBootIfPending(lifecycleRendererFailureReason(runtime.rendererBootFailureReason))
+    lifecycleRecorder.failStartup(startupStage, lifecycleStartupFailureReason(cause, runtime))
+    electronLogger.errorCause(cause)
+    let exitCode = 1
+    const failureRoute = routeDesktopStartupFailure({
+      appReady: app.isReady(),
+      stage: startupStage,
+    })
+    const recoveryActionsSafe = await generation.quiesceForRecovery()
+    if (failureRoute === 'startup-recovery') {
+      const detail = cause instanceof Error ? cause.message : String(cause)
+      const recoveryResult = await openStartupRecoveryWindow(
+        detail,
+        recoveryActionsSafe ? startupRecoveryController : undefined,
+      )
+      if (recoveryResult === 'restart') {
+        nativeExit.requestRelaunch()
+        exitCode = 0
       }
     }
+    startupRecoveryController?.dispose()
     await shutdown.request(exitCode)
   }
 }
 
-void start()
+async function run(): Promise<void> {
+  app.setName(PRODUCT_NAME)
+  if (process.argv.includes('--export-diagnostics')) {
+    try {
+      await app.whenReady()
+      const path = await exportDesktopDiagnostics(app.getPath('userData'), {
+        appVersion: desktopProductVersion(),
+        crashDumpsDir: app.getPath('crashDumps'),
+      })
+      await new Promise<void>((resolve, reject) => {
+        process.stdout.write(`${path}\n`, error => {
+          if (error === undefined || error === null) resolve()
+          else reject(error)
+        })
+      })
+      app.exit(0)
+    } catch (cause) {
+      const message = `dsh-plugin-desktop: failed to export diagnostics: ${cause instanceof Error ? cause.stack ?? cause.message : String(cause)}\n`
+      await new Promise<void>(resolve => {
+        process.stderr.write(message, () => { resolve() })
+      })
+      app.exit(1)
+    }
+    return
+  }
+  await start()
+}
+
+/** Last-resort branch for launcher failures that happen before start's owned coordinator exists. */
+async function handleFatalLauncherFailure(cause: unknown): Promise<void> {
+  const detail = maskSecrets(cause instanceof Error ? cause.stack ?? cause.message : String(cause))
+  process.stderr.write(`${BIN_NAME}: fatal launcher failure: ${detail}\n`)
+  if (!app.isReady()) {
+    app.exit(1)
+    return
+  }
+  try {
+    const recoveryWindow = new DesktopStartupRecoveryWindow({
+      locale: desktopLocaleFromLanguageTag(app.getLocale()),
+      failureStage: 'electron-ready',
+      failureDetail: detail,
+      exportDiagnostics: async signal => await exportDesktopDiagnostics(app.getPath('userData'), {
+        appVersion: desktopProductVersion(),
+        crashDumpsDir: app.getPath('crashDumps'),
+        signal,
+      }),
+    })
+    const result = await recoveryWindow.run()
+    if (result === 'restart') {
+      app.relaunch()
+      app.exit(0)
+    } else {
+      app.exit(1)
+    }
+  } catch (windowCause) {
+    process.stderr.write(
+      `${BIN_NAME}: fatal recovery window failure: ${maskSecrets(windowCause instanceof Error ? windowCause.stack ?? windowCause.message : String(windowCause))}\n`,
+    )
+    app.exit(1)
+  }
+}
+
+void run().catch(async (cause: unknown) => { await handleFatalLauncherFailure(cause) })

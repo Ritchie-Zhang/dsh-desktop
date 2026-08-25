@@ -14,9 +14,14 @@ import {
   type Stats,
   unlinkSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isMainThread, parentPort, workerData } from 'node:worker_threads'
 import AdmZip from 'adm-zip'
+import {
+  DESKTOP_LIFECYCLE_EVIDENCE_ENTRY,
+  DESKTOP_LIFECYCLE_SUMMARY_ENTRY,
+  summarizeDesktopLifecycleEvidence,
+} from './lifecycle-events.ts'
 import { isDesktopLogFileName } from './log-files.ts'
 
 const DIAGNOSTIC_ARCHIVE = /^diagnostics-\d+(?:-[0-9a-f-]+)?\.zip$/u
@@ -26,8 +31,11 @@ const SKIPPABLE_FILE_ERRORS = new Set(['EACCES', 'EBUSY', 'ELOOP', 'ENOENT', 'EN
 interface DiagnosticExportWorkerData {
   readonly logsDir: string
   readonly userDataDir: string
+  readonly appVersion: string
   readonly maxEvidenceBytes: number
   readonly crashDumpsDir?: string
+  readonly runStatePath?: string
+  readonly lifecycleEvidencePath?: string
 }
 
 export type DiagnosticExportWorkerResult =
@@ -56,6 +64,32 @@ function regularLogEntry(logsDir: string, name: string): LogEntry | undefined {
   } catch (cause) {
     if (skippableFileError(cause)) return undefined
     throw cause
+  }
+}
+
+function regularEvidenceEntry(path: string, name: string, ownerDir: string): LogEntry | undefined {
+  try {
+    const stats = lstatSync(path)
+    if (stats.isSymbolicLink() || !stats.isFile() || hasLinkedParent(path, ownerDir)) return undefined
+    return { name, path, stats }
+  } catch (cause) {
+    if (skippableFileError(cause)) return undefined
+    throw cause
+  }
+}
+
+function hasLinkedParent(path: string, ownerDir: string): boolean {
+  const owner = resolve(ownerDir)
+  let current = dirname(resolve(path))
+  const relativeParent = relative(owner, current)
+  if (relativeParent === '..' || relativeParent.startsWith(`..${sep}`) || isAbsolute(relativeParent)) return true
+  while (true) {
+    const stats = lstatSync(current)
+    if (stats.isSymbolicLink()) return true
+    if (relative(owner, current) === '') return false
+    const parent = dirname(current)
+    if (parent === current) return true
+    current = parent
   }
 }
 
@@ -147,24 +181,59 @@ async function createDiagnosticsArchive(data: DiagnosticExportWorkerData): Promi
     .sort((a, b) => b.stats.mtimeMs - a.stats.mtimeMs || b.name.localeCompare(a.name, 'en'))
   const crashCandidates = crashDumpEntries(data.crashDumpsDir)
     .sort((a, b) => b.stats.mtimeMs - a.stats.mtimeMs || b.name.localeCompare(a.name, 'en'))
+  const runStateCandidate = data.runStatePath === undefined
+    ? undefined
+    : regularEvidenceEntry(data.runStatePath, 'crash-evidence/active-run.json', data.userDataDir)
+  const lifecycleCandidate = data.lifecycleEvidencePath === undefined
+    ? undefined
+    : regularEvidenceEntry(data.lifecycleEvidencePath, DESKTOP_LIFECYCLE_EVIDENCE_ENTRY, data.userDataDir)
   const zip = new AdmZip()
   let includedBytes = 0
   let omittedFiles = 0
   let includedCrashDumps = 0
   let omittedCrashDumps = 0
-  for (const entry of [...crashCandidates, ...candidates]) {
+  let includedActiveRunMarker = false
+  let omittedActiveRunMarker = false
+  let includedLifecycleEvidence = false
+  let omittedLifecycleEvidence = false
+  let includedLifecycleSummary = false
+  let omittedLifecycleSummary = false
+  if (lifecycleCandidate !== undefined) {
+    const content = readStableLog(lifecycleCandidate, data.maxEvidenceBytes - includedBytes)
+    if (content === undefined) {
+      omittedLifecycleEvidence = true
+    } else {
+      zip.addFile(lifecycleCandidate.name, content)
+      includedBytes += content.byteLength
+      includedLifecycleEvidence = true
+      const summary = summarizeDesktopLifecycleEvidence(content)
+      if (summary !== undefined) {
+        if (summary.byteLength <= data.maxEvidenceBytes - includedBytes) {
+          zip.addFile(DESKTOP_LIFECYCLE_SUMMARY_ENTRY, summary)
+          includedBytes += summary.byteLength
+          includedLifecycleSummary = true
+        } else {
+          omittedLifecycleSummary = true
+        }
+      }
+    }
+  }
+  for (const entry of [...(runStateCandidate === undefined ? [] : [runStateCandidate]), ...crashCandidates, ...candidates]) {
     const content = readStableLog(entry, data.maxEvidenceBytes - includedBytes)
     if (content === undefined) {
       if (entry.name.startsWith('crash-dumps/')) omittedCrashDumps += 1
+      else if (entry.name === 'crash-evidence/active-run.json') omittedActiveRunMarker = true
       else omittedFiles += 1
       continue
     }
     zip.addFile(entry.name, content)
     includedBytes += content.byteLength
     if (entry.name.startsWith('crash-dumps/')) includedCrashDumps += 1
+    else if (entry.name === 'crash-evidence/active-run.json') includedActiveRunMarker = true
   }
   const info = [
     'app: dsh-plugin-desktop',
+    `desktop-version: ${data.appVersion}`,
     `platform: ${process.platform}`,
     `arch: ${process.arch}`,
     `node: ${process.version}`,
@@ -175,8 +244,14 @@ async function createDiagnosticsArchive(data: DiagnosticExportWorkerData): Promi
     `omitted-log-files: ${String(omittedFiles)}`,
     `included-crash-dumps: ${String(includedCrashDumps)}`,
     `omitted-crash-dumps: ${String(omittedCrashDumps)}`,
+    `included-active-run-marker: ${String(includedActiveRunMarker)}`,
+    `omitted-active-run-marker: ${String(omittedActiveRunMarker)}`,
+    `included-lifecycle-evidence: ${String(includedLifecycleEvidence)}`,
+    `omitted-lifecycle-evidence: ${String(omittedLifecycleEvidence)}`,
+    `included-lifecycle-summary: ${String(includedLifecycleSummary)}`,
+    `omitted-lifecycle-summary: ${String(omittedLifecycleSummary)}`,
     `evidence-byte-limit: ${String(data.maxEvidenceBytes)}`,
-    'privacy: logs may contain local paths, workspace IDs, and session IDs; crash dumps may contain process memory',
+    'privacy: logs may contain local paths, workspace IDs, and session IDs; crash dumps may contain process memory; lifecycle evidence contains startup timings and bounded plugin IDs',
   ].join('\n')
   zip.addFile('system-info.txt', Buffer.from(`${info}\n`, 'utf8'))
 

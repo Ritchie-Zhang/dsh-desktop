@@ -72,7 +72,7 @@ describe('packaged dsh bootstrap', () => {
       '工作 profile',
       'update',
     ])
-    expect(() => withDefaultDesktopProfile([], '../desktop')).toThrow('invalid profile name')
+    expect(() => withDefaultDesktopProfile([], '../desktop')).toThrow('invalid desktop profile name')
   })
 
   it('uses the physical unpacked dependency tree only inside an Electron package', () => {

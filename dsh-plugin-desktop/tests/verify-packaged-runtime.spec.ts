@@ -12,6 +12,7 @@ import {
   resolvePackagedAsarPath,
   resolvePackagedUnpackedRoot,
   smokePackagedDiagnosticWorker,
+  verifyUnpackedArchiveMirror,
   verifyPackagedRuntime,
   type ArchiveLister,
   type FileProbe,
@@ -69,6 +70,7 @@ describe('packaged desktop runtime verification', () => {
         expect(workerPath).toBe(join(unpackedRoot, 'lib', 'diagnostic-export-worker.js'))
         expect(readFileSync(join(workerData.logsDir, 'dsh-2000-01-01.log'), 'utf8'))
           .toBe('packaged worker smoke\n')
+        expect(workerData.appVersion).toBe('packaged-smoke')
         expect(workerData.maxEvidenceBytes).toBe(1024)
         const crashDump = readFileSync(join(workerData.crashDumpsDir, 'pending', 'packaged-smoke.dmp'))
         expect(crashDump.toString('utf8')).toBe('packaged crash dump smoke\n')
@@ -135,7 +137,8 @@ describe('packaged desktop runtime verification', () => {
     expect(resolvePackagedUnpackedRoot(context('/build', platform))).toBe(unpackedRoot)
     expect(exists).toHaveBeenCalledTimes(
       REQUIRED_UNPACKED_RUNTIME_ENTRIES.length
-        + (platform === 'win32' ? REQUIRED_WINDOWS_X64_NODE_PTY_ENTRIES.length : 0),
+        + (platform === 'win32' ? REQUIRED_WINDOWS_X64_NODE_PTY_ENTRIES.length : 0)
+        + completeArchiveEntries().length,
     )
     expect(resolvePackage.mock.calls.map(([specifier]) => specifier))
       .toEqual(REQUIRED_UNPACKED_PACKAGE_SPECIFIERS)
@@ -169,8 +172,20 @@ describe('packaged desktop runtime verification', () => {
     expect(exists).toHaveBeenCalledTimes(
       REQUIRED_UNPACKED_RUNTIME_ENTRIES.length
         + REQUIRED_MACOS_UNIVERSAL_ENTRIES.length
-        + FORBIDDEN_MACOS_UNIVERSAL_ENTRIES.length,
+        + FORBIDDEN_MACOS_UNIVERSAL_ENTRIES.length
+        + completeArchiveEntries().length,
     )
+  })
+
+  it('rejects any ASAR-declared unpacked dependency missing from the physical tree', () => {
+    const unpackedRoot = join('/build', 'resources', 'app.asar.unpacked')
+    const missing = 'node_modules/yaml/dist/index.js'
+
+    expect(() => verifyUnpackedArchiveMirror(
+      new Set(['lib/main.js', missing, 'node_modules/zod/index.js']),
+      unpackedRoot,
+      filename => filename !== join(unpackedRoot, missing),
+    )).toThrow(`missing ASAR-declared physical entries: ${missing}`)
   })
 
   it('rejects a host-architecture node-pty build from a universal app', () => {
@@ -265,6 +280,25 @@ describe('packaged desktop runtime verification', () => {
       resolvePackage,
     )).toThrow(
       `packaged runtime at ${unpackedRoot} cannot resolve required package export dsh-plugin-desktop/profiles`,
+    )
+  })
+
+  it('fails loud when schemastery is absent from app.asar.unpacked', () => {
+    const runtimeContext = context('/build', 'win32')
+    const unpackedRoot = resolvePackagedUnpackedRoot(runtimeContext)
+    const specifier = '@deepseek-ai/schemastery/package.json'
+    const resolvePackage = vi.fn<PackageResolver>((requested) => {
+      if (requested === specifier) throw new Error('missing package')
+      return completePackageResolver(unpackedRoot)(requested)
+    })
+
+    expect(() => verifyPackagedRuntime(
+      runtimeContext,
+      () => completeArchiveEntries(),
+      () => true,
+      resolvePackage,
+    )).toThrow(
+      `packaged runtime at ${unpackedRoot} cannot resolve required package export ${specifier}`,
     )
   })
 
